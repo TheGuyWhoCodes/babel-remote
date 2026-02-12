@@ -1,13 +1,11 @@
 /**
- * Babel Remote - Universal Remote Control
+ * Babel Remote — ESP32 eInk Universal Remote Control
  *
- * An all-in-one remote supporting:
- * - IR control for TVs, soundbars, and other devices
- * - Bluetooth HID for Google TV / Android TV
- * - TFT display for UI
- * - Physical button input
- *
- * Built for ESP32 (Adafruit Feather series recommended)
+ * Hardware: Adafruit ESP32 Feather V2
+ *           + Adafruit 3.52" 340x180 Quad-Color eInk (via eInk Feather Friend)
+ *           + 5x4 button matrix (20 buttons)
+ *           + IR LED on GPIO 26
+ *           + BLE HID (Google TV) + custom GATT (base station)
  */
 
 #include <Arduino.h>
@@ -26,298 +24,263 @@ enum class AppMode : uint8_t {
     STARTUP,
     HOME,
     REMOTE,
-    SETTINGS,
-    IR_LEARN,
-    BLE_PAIR
+    WEATHER,
+    STATUS
 };
 
 struct AppState {
     AppMode mode;
     uint8_t activeDeviceSlot;
     DeviceProfile activeDevice;
-    uint8_t menuSelection;
-    bool dirty;  // Needs display update
+    bool dirty;  // needs display update
 } appState;
 
 // =============================================================================
-// FreeRTOS Task Handles
+// FreeRTOS handles
 // =============================================================================
-TaskHandle_t inputTaskHandle = NULL;
+TaskHandle_t inputTaskHandle   = NULL;
 TaskHandle_t displayTaskHandle = NULL;
-TaskHandle_t bleTaskHandle = NULL;
 
-// Synchronization
 SemaphoreHandle_t stateMutex;
 QueueHandle_t actionQueue;
 
-// =============================================================================
-// Action Queue Structure
-// =============================================================================
 struct RemoteAction {
     ButtonAction button;
-    ButtonEvent event;
-    bool useIR;
-    bool useBLE;
+    ButtonEvent  event;
 };
 
 // =============================================================================
-// Forward Declarations
+// Forward declarations
 // =============================================================================
 void inputTask(void* param);
 void displayTask(void* param);
-void bleTask(void* param);
 void handleButtonEvent(ButtonAction action, ButtonEvent event);
 void executeAction(const RemoteAction& action);
 void switchMode(AppMode newMode);
 void loadActiveDevice();
-void handleHomeAction(const RemoteAction& action);
-void handleRemoteAction(const RemoteAction& action);
-void handleSettingsAction(const RemoteAction& action);
-void handleIRLearnAction(const RemoteAction& action);
-void handleBLEPairAction(const RemoteAction& action);
+void onBaseMessage(const uint8_t* data, size_t len);
 
 // =============================================================================
 // Setup
 // =============================================================================
 void setup() {
-    // Initialize serial for debugging
     DEBUG_SERIAL.begin(DEBUG_BAUD);
     DEBUG_PRINTLN("\n\n=== Babel Remote Starting ===");
 
-    // Create synchronization primitives
-    stateMutex = xSemaphoreCreateMutex();
+    stateMutex  = xSemaphoreCreateMutex();
     actionQueue = xQueueCreate(16, sizeof(RemoteAction));
 
-    // Initialize storage first (needed for loading saved configs)
+    // Storage
     if (!storage.begin()) {
         DEBUG_PRINTLN("Storage init failed!");
     }
 
-    // Initialize display
-    if (!display.begin()) {
+    // Display — show splash immediately
+    if (!displayController.begin()) {
         DEBUG_PRINTLN("Display init failed!");
     }
+    displayController.showSplash();
 
-    // Show splash screen while initializing other components
-    display.showSplashScreen();
-
-    // Initialize IR controller
+    // IR
     if (!irController.begin()) {
         DEBUG_PRINTLN("IR init failed!");
     }
 
-    // Initialize Bluetooth controller
+    // BLE
     if (!bleController.begin()) {
         DEBUG_PRINTLN("BLE init failed!");
     }
+    bleController.setBaseMessageCallback(onBaseMessage);
+    bleController.startAdvertising();
 
-    // Initialize input controller
+    // Input (button matrix)
     if (!inputController.begin()) {
         DEBUG_PRINTLN("Input init failed!");
     }
-
-    // Set up button callback
     inputController.setCallback(handleButtonEvent);
 
-    // Initialize application state
+    // App state
     appState.mode = AppMode::STARTUP;
     appState.activeDeviceSlot = storage.getActiveDevice();
-    appState.menuSelection = 0;
     appState.dirty = true;
-
-    // Load active device profile
     loadActiveDevice();
 
-    // Start Bluetooth advertising
-    bleController.startAdvertising();
+    // FreeRTOS tasks
+    xTaskCreatePinnedToCore(inputTask, "InputTask",
+        TASK_STACK_SIZE_SMALL, NULL, TASK_PRIORITY_INPUT, &inputTaskHandle, 1);
 
-    // Create FreeRTOS tasks
-    xTaskCreatePinnedToCore(
-        inputTask,
-        "InputTask",
-        TASK_STACK_SIZE_SMALL,
-        NULL,
-        TASK_PRIORITY_INPUT,
-        &inputTaskHandle,
-        1  // Core 1
-    );
+    xTaskCreatePinnedToCore(displayTask, "DisplayTask",
+        TASK_STACK_SIZE_MEDIUM, NULL, TASK_PRIORITY_DISPLAY, &displayTaskHandle, 1);
 
-    xTaskCreatePinnedToCore(
-        displayTask,
-        "DisplayTask",
-        TASK_STACK_SIZE_MEDIUM,
-        NULL,
-        TASK_PRIORITY_DISPLAY,
-        &displayTaskHandle,
-        1  // Core 1
-    );
-
-    xTaskCreatePinnedToCore(
-        bleTask,
-        "BLETask",
-        TASK_STACK_SIZE_LARGE,
-        NULL,
-        TASK_PRIORITY_BLE,
-        &bleTaskHandle,
-        0  // Core 0 (BLE runs better on core 0)
-    );
-
-    // Brief delay for splash screen
-    vTaskDelay(pdMS_TO_TICKS(1500));
-
-    // Switch to home mode
+    // Let splash show for a moment, then go home
+    vTaskDelay(pdMS_TO_TICKS(2000));
     switchMode(AppMode::HOME);
 
     DEBUG_PRINTLN("=== Babel Remote Ready ===");
 }
 
 // =============================================================================
-// Main Loop (not used with FreeRTOS tasks, but kept for compatibility)
+// Main loop (work done in tasks)
 // =============================================================================
 void loop() {
-    // All work is done in FreeRTOS tasks
     vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 // =============================================================================
-// Input Task - Handles button polling and event processing
+// Input task — scans button matrix, dispatches actions
 // =============================================================================
 void inputTask(void* param) {
-    TickType_t lastWakeTime = xTaskGetTickCount();
-
+    TickType_t lastWake = xTaskGetTickCount();
     while (true) {
-        // Poll buttons
         inputController.update();
 
-        // Process any queued actions
         RemoteAction action;
         while (xQueueReceive(actionQueue, &action, 0) == pdTRUE) {
             executeAction(action);
         }
 
-        // Run at fixed interval
-        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(INPUT_POLL_INTERVAL));
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(INPUT_POLL_INTERVAL));
     }
 }
 
 // =============================================================================
-// Display Task - Handles screen updates
+// Display task — redraws only when dirty flag is set
 // =============================================================================
 void displayTask(void* param) {
-    TickType_t lastWakeTime = xTaskGetTickCount();
-
+    TickType_t lastWake = xTaskGetTickCount();
     while (true) {
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             if (appState.dirty) {
-                // Update display based on current mode
                 switch (appState.mode) {
                     case AppMode::HOME:
-                        display.setView(ScreenView::HOME);
+                        displayController.showHome(
+                            bleController.isConnected(),
+                            bleController.getBatteryLevel());
                         break;
-
                     case AppMode::REMOTE:
-                        display.showRemoteControl(
+                        displayController.showRemote(
                             appState.activeDevice.name,
-                            appState.activeDevice.type
-                        );
+                            bleController.isConnected());
                         break;
-
-                    case AppMode::SETTINGS:
-                        display.setView(ScreenView::SETTINGS);
-                        break;
-
-                    case AppMode::IR_LEARN:
-                        display.setView(ScreenView::IR_LEARN);
-                        break;
-
-                    case AppMode::BLE_PAIR:
-                        display.setView(ScreenView::BLE_PAIR);
-                        break;
-
                     default:
                         break;
                 }
-
                 appState.dirty = false;
             }
-
-            // Update status bar
-            display.setBluetoothStatus(bleController.isConnected());
-
             xSemaphoreGive(stateMutex);
         }
-
-        // Update loading animation if active
-        display.updateLoadingAnimation();
-
-        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(DISPLAY_UPDATE_INTERVAL));
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(DISPLAY_UPDATE_INTERVAL));
     }
 }
 
 // =============================================================================
-// BLE Task - Handles Bluetooth communication
-// =============================================================================
-void bleTask(void* param) {
-    TickType_t lastWakeTime = xTaskGetTickCount();
-
-    while (true) {
-        // BLE events are handled by callbacks
-        // This task can be used for periodic status updates
-
-        // Update battery level (example - would read from ADC)
-        // bleController.setBatteryLevel(readBatteryLevel());
-
-        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(BLE_UPDATE_INTERVAL));
-    }
-}
-
-// =============================================================================
-// Button Event Handler (called from ISR context via callback)
+// Button callback (called from input task context)
 // =============================================================================
 void handleButtonEvent(ButtonAction action, ButtonEvent event) {
-    // Queue action for processing in task context
-    RemoteAction remoteAction;
-    remoteAction.button = action;
-    remoteAction.event = event;
-    remoteAction.useIR = !appState.activeDevice.useBluetooth;
-    remoteAction.useBLE = appState.activeDevice.useBluetooth;
-
-    xQueueSendFromISR(actionQueue, &remoteAction, NULL);
+    RemoteAction ra = { action, event };
+    xQueueSend(actionQueue, &ra, 0);
 }
 
 // =============================================================================
-// Execute Remote Action
+// Execute a remote action
 // =============================================================================
 void executeAction(const RemoteAction& action) {
-    // Only act on press events for navigation, both press and repeat for volume
     if (action.event != ButtonEvent::PRESSED &&
         action.event != ButtonEvent::REPEAT) {
         return;
     }
 
-    // Handle mode-specific actions
+    DEBUG_PRINTF("[Action] button=%d event=%d\n",
+                 (int)action.button, (int)action.event);
+
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
 
+        // --- Global actions (work in any mode) ---
+        switch (action.button) {
+            case ButtonAction::BASE_STATION: {
+                // Send a request to the base station
+                const char* msg = "{\"cmd\":\"status\"}";
+                bleController.sendToBase(
+                    reinterpret_cast<const uint8_t*>(msg), strlen(msg));
+                xSemaphoreGive(stateMutex);
+                return;
+            }
+            case ButtonAction::ASSISTANT:
+                bleController.sendGoogleAssistant();
+                xSemaphoreGive(stateMutex);
+                return;
+            default:
+                break;
+        }
+
+        // --- Mode-specific ---
         switch (appState.mode) {
             case AppMode::HOME:
-                handleHomeAction(action);
+                // Any button press in home → switch to remote mode
+                if (action.button == ButtonAction::SELECT ||
+                    action.button == ButtonAction::POWER) {
+                    switchMode(AppMode::REMOTE);
+                }
                 break;
 
-            case AppMode::REMOTE:
-                handleRemoteAction(action);
-                break;
+            case AppMode::REMOTE: {
+                // Back long-press → home
+                if (action.button == ButtonAction::BACK &&
+                    action.event == ButtonEvent::REPEAT) {
+                    switchMode(AppMode::HOME);
+                    break;
+                }
 
-            case AppMode::SETTINGS:
-                handleSettingsAction(action);
-                break;
+                bool useBLE = appState.activeDevice.useBluetooth &&
+                              bleController.isConnected();
 
-            case AppMode::IR_LEARN:
-                handleIRLearnAction(action);
-                break;
+                // BLE HID
+                if (useBLE) {
+                    switch (action.button) {
+                        case ButtonAction::UP:        bleController.sendUp(); break;
+                        case ButtonAction::DOWN:      bleController.sendDown(); break;
+                        case ButtonAction::LEFT:      bleController.sendLeft(); break;
+                        case ButtonAction::RIGHT:     bleController.sendRight(); break;
+                        case ButtonAction::SELECT:    bleController.sendSelect(); break;
+                        case ButtonAction::BACK:      bleController.sendBack(); break;
+                        case ButtonAction::HOME:      bleController.sendHome(); break;
+                        case ButtonAction::VOL_UP:    bleController.sendVolumeUp(); break;
+                        case ButtonAction::VOL_DOWN:  bleController.sendVolumeDown(); break;
+                        case ButtonAction::MUTE:      bleController.sendMute(); break;
+                        case ButtonAction::POWER:     bleController.sendPower(); break;
+                        case ButtonAction::PLAY_PAUSE:bleController.sendPlayPause(); break;
+                        case ButtonAction::REWIND:    bleController.sendRewind(); break;
+                        case ButtonAction::FAST_FORWARD: bleController.sendFastForward(); break;
+                        default: break;
+                    }
+                }
 
-            case AppMode::BLE_PAIR:
-                handleBLEPairAction(action);
+                // IR (always send if we have a code — allows dual control)
+                if (!appState.activeDevice.useBluetooth) {
+                    uint64_t code = 0;
+                    switch (action.button) {
+                        case ButtonAction::POWER:    code = IRCodes::SAMSUNG_POWER; break;
+                        case ButtonAction::VOL_UP:   code = IRCodes::SAMSUNG_VOL_UP; break;
+                        case ButtonAction::VOL_DOWN: code = IRCodes::SAMSUNG_VOL_DOWN; break;
+                        case ButtonAction::MUTE:     code = IRCodes::SAMSUNG_MUTE; break;
+                        case ButtonAction::CH_UP:    code = IRCodes::SAMSUNG_CH_UP; break;
+                        case ButtonAction::CH_DOWN:  code = IRCodes::SAMSUNG_CH_DOWN; break;
+                        case ButtonAction::INPUT_SOURCE: code = IRCodes::SAMSUNG_INPUT; break;
+                        case ButtonAction::UP:       code = IRCodes::SAMSUNG_UP; break;
+                        case ButtonAction::DOWN:     code = IRCodes::SAMSUNG_DOWN; break;
+                        case ButtonAction::LEFT:     code = IRCodes::SAMSUNG_LEFT; break;
+                        case ButtonAction::RIGHT:    code = IRCodes::SAMSUNG_RIGHT; break;
+                        case ButtonAction::SELECT:   code = IRCodes::SAMSUNG_SELECT; break;
+                        case ButtonAction::BACK:     code = IRCodes::SAMSUNG_BACK; break;
+                        case ButtonAction::HOME:     code = IRCodes::SAMSUNG_HOME; break;
+                        default: break;
+                    }
+                    if (code != 0) {
+                        irController.sendSamsung(code);
+                    }
+                }
                 break;
+            }
 
             default:
                 break;
@@ -328,248 +291,40 @@ void executeAction(const RemoteAction& action) {
 }
 
 // =============================================================================
-// Mode-Specific Action Handlers
-// =============================================================================
-void handleHomeAction(const RemoteAction& action) {
-    switch (action.button) {
-        case ButtonAction::UP:
-            if (appState.menuSelection > 0) {
-                appState.menuSelection--;
-                appState.dirty = true;
-            }
-            break;
-
-        case ButtonAction::DOWN:
-            if (appState.menuSelection < 3) {
-                appState.menuSelection++;
-                appState.dirty = true;
-            }
-            break;
-
-        case ButtonAction::SELECT:
-            // Handle menu selection
-            switch (appState.menuSelection) {
-                case 0: // First device
-                case 1: // Second device
-                    appState.activeDeviceSlot = appState.menuSelection;
-                    loadActiveDevice();
-                    switchMode(AppMode::REMOTE);
-                    break;
-                case 2: // Add device
-                    // TODO: Device setup wizard
-                    break;
-                case 3: // Settings
-                    switchMode(AppMode::SETTINGS);
-                    break;
-            }
-            break;
-
-        default:
-            break;
-    }
-}
-
-void handleRemoteAction(const RemoteAction& action) {
-    bool sent = false;
-
-    // Send to device via appropriate method
-    if (action.useBLE && bleController.isConnected()) {
-        switch (action.button) {
-            case ButtonAction::UP:
-                sent = bleController.sendUp();
-                break;
-            case ButtonAction::DOWN:
-                sent = bleController.sendDown();
-                break;
-            case ButtonAction::LEFT:
-                sent = bleController.sendLeft();
-                break;
-            case ButtonAction::RIGHT:
-                sent = bleController.sendRight();
-                break;
-            case ButtonAction::SELECT:
-                sent = bleController.sendSelect();
-                break;
-            case ButtonAction::BACK:
-                sent = bleController.sendBack();
-                break;
-            case ButtonAction::HOME:
-                sent = bleController.sendHome();
-                break;
-            case ButtonAction::VOL_UP:
-                sent = bleController.sendVolumeUp();
-                break;
-            case ButtonAction::VOL_DOWN:
-                sent = bleController.sendVolumeDown();
-                break;
-            case ButtonAction::MUTE:
-                sent = bleController.sendMute();
-                break;
-            case ButtonAction::POWER:
-                sent = bleController.sendPower();
-                break;
-            default:
-                break;
-        }
-
-        if (sent) {
-            display.showBLESending();
-        }
-    }
-
-    if (action.useIR) {
-        // Get IR code for this button from device profile
-        // Using Samsung codes as example - would load from storage
-        uint64_t code = 0;
-
-        switch (action.button) {
-            case ButtonAction::POWER:
-                code = IRCodes::SAMSUNG_POWER;
-                break;
-            case ButtonAction::VOL_UP:
-                code = IRCodes::SAMSUNG_VOL_UP;
-                break;
-            case ButtonAction::VOL_DOWN:
-                code = IRCodes::SAMSUNG_VOL_DOWN;
-                break;
-            case ButtonAction::MUTE:
-                code = IRCodes::SAMSUNG_MUTE;
-                break;
-            case ButtonAction::UP:
-                code = IRCodes::SAMSUNG_UP;
-                break;
-            case ButtonAction::DOWN:
-                code = IRCodes::SAMSUNG_DOWN;
-                break;
-            case ButtonAction::LEFT:
-                code = IRCodes::SAMSUNG_LEFT;
-                break;
-            case ButtonAction::RIGHT:
-                code = IRCodes::SAMSUNG_RIGHT;
-                break;
-            case ButtonAction::SELECT:
-                code = IRCodes::SAMSUNG_SELECT;
-                break;
-            case ButtonAction::BACK:
-                code = IRCodes::SAMSUNG_BACK;
-                break;
-            case ButtonAction::HOME:
-                code = IRCodes::SAMSUNG_HOME;
-                break;
-            default:
-                break;
-        }
-
-        if (code != 0) {
-            sent = irController.sendSamsung(code);
-            if (sent) {
-                display.showIRSending();
-            }
-        }
-    }
-
-    // Handle back button for navigation
-    if (action.button == ButtonAction::BACK && action.event == ButtonEvent::LONG_PRESS) {
-        switchMode(AppMode::HOME);
-    }
-}
-
-void handleSettingsAction(const RemoteAction& action) {
-    switch (action.button) {
-        case ButtonAction::UP:
-            if (appState.menuSelection > 0) {
-                appState.menuSelection--;
-                appState.dirty = true;
-            }
-            break;
-
-        case ButtonAction::DOWN:
-            if (appState.menuSelection < 4) {
-                appState.menuSelection++;
-                appState.dirty = true;
-            }
-            break;
-
-        case ButtonAction::SELECT:
-            switch (appState.menuSelection) {
-                case 0: // Brightness
-                    // TODO: Brightness adjustment
-                    break;
-                case 1: // IR Learn
-                    switchMode(AppMode::IR_LEARN);
-                    break;
-                case 2: // BLE Pair
-                    switchMode(AppMode::BLE_PAIR);
-                    break;
-                case 3: // About
-                    // TODO: About screen
-                    break;
-                case 4: // Factory Reset
-                    // TODO: Confirmation dialog
-                    break;
-            }
-            break;
-
-        case ButtonAction::BACK:
-            switchMode(AppMode::HOME);
-            break;
-
-        default:
-            break;
-    }
-}
-
-void handleIRLearnAction(const RemoteAction& action) {
-    if (action.button == ButtonAction::BACK) {
-        irController.stopLearning();
-        switchMode(AppMode::SETTINGS);
-    }
-}
-
-void handleBLEPairAction(const RemoteAction& action) {
-    if (action.button == ButtonAction::BACK) {
-        bleController.stopAdvertising();
-        switchMode(AppMode::SETTINGS);
-    }
-}
-
-// =============================================================================
-// Utility Functions
+// Mode switching
 // =============================================================================
 void switchMode(AppMode newMode) {
     appState.mode = newMode;
-    appState.menuSelection = 0;
     appState.dirty = true;
-
-    DEBUG_PRINTF("Mode changed to: %d\n", (int)newMode);
-
-    // Mode-specific initialization
-    switch (newMode) {
-        case AppMode::IR_LEARN:
-            irController.startLearning();
-            display.startLoadingAnimation();
-            break;
-
-        case AppMode::BLE_PAIR:
-            bleController.startPairing();
-            display.startLoadingAnimation();
-            break;
-
-        default:
-            display.stopLoadingAnimation();
-            break;
-    }
+    DEBUG_PRINTF("[App] Mode → %d\n", (int)newMode);
 }
 
 void loadActiveDevice() {
     if (!storage.loadDevice(appState.activeDeviceSlot, appState.activeDevice)) {
-        // No device saved, use defaults
-        strcpy(appState.activeDevice.name, "Default TV");
+        strcpy(appState.activeDevice.name, "Samsung TV");
         appState.activeDevice.type = DeviceType::TV;
         appState.activeDevice.useBluetooth = false;
     }
-
-    DEBUG_PRINTF("Loaded device: %s (BT: %d)\n",
+    DEBUG_PRINTF("[App] Device: %s (BT=%d)\n",
                  appState.activeDevice.name,
                  appState.activeDevice.useBluetooth);
+}
+
+// =============================================================================
+// Base station message handler
+// =============================================================================
+void onBaseMessage(const uint8_t* data, size_t len) {
+    // Display whatever the base sends — weather, time, status, etc.
+    char buf[256];
+    size_t copyLen = (len < sizeof(buf) - 1) ? len : sizeof(buf) - 1;
+    memcpy(buf, data, copyLen);
+    buf[copyLen] = '\0';
+
+    DEBUG_PRINTF("[Base] Received: %s\n", buf);
+
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        displayController.showMessage("Base Station", buf);
+        appState.dirty = false;  // we just drew
+        xSemaphoreGive(stateMutex);
+    }
 }

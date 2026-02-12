@@ -11,7 +11,6 @@
 
 // =============================================================================
 // BLE HID Key Codes (Consumer Control)
-// These map to standard USB HID consumer control codes
 // =============================================================================
 namespace BLEKeys {
     // Media Control
@@ -29,19 +28,18 @@ namespace BLEKeys {
 
     // Power
     constexpr uint16_t POWER            = 0x0030;
-    constexpr uint16_t SLEEP            = 0x0032;
 
-    // Navigation (using keyboard codes)
+    // Navigation (keyboard codes)
     constexpr uint8_t KEY_UP            = 0x52;
     constexpr uint8_t KEY_DOWN          = 0x51;
     constexpr uint8_t KEY_LEFT          = 0x50;
     constexpr uint8_t KEY_RIGHT         = 0x4F;
     constexpr uint8_t KEY_ENTER         = 0x28;
     constexpr uint8_t KEY_ESCAPE        = 0x29;  // Back
-    constexpr uint8_t KEY_HOME          = 0x4A;  // Home (Page Up on some devices)
+    constexpr uint8_t KEY_HOME          = 0x4A;
 
-    // Google TV specific (via keyboard)
-    constexpr uint8_t KEY_SEARCH        = 0x74;  // F5 - triggers Google Assistant on some devices
+    // Google TV
+    constexpr uint8_t KEY_SEARCH        = 0x74;  // Google Assistant
 }
 
 // =============================================================================
@@ -57,15 +55,20 @@ enum class BLEState : uint8_t {
 };
 
 // =============================================================================
-// Bluetooth Controller Class
-// Implements BLE HID for Google TV / Android TV control
+// Callback type for incoming base-station messages
 // =============================================================================
-class BluetoothController : public BLEServerCallbacks, public BLECharacteristicCallbacks {
+typedef void (*BaseMessageCallback)(const uint8_t* data, size_t len);
+
+// =============================================================================
+// Bluetooth Controller Class
+// BLE HID for Google TV + custom GATT service for base station
+// =============================================================================
+class BluetoothController : public BLEServerCallbacks,
+                             public BLECharacteristicCallbacks {
 public:
     BluetoothController();
     ~BluetoothController();
 
-    // Initialize BLE
     bool begin();
     void end();
 
@@ -75,19 +78,16 @@ public:
     bool disconnect();
     bool isConnected() const { return _state == BLEState::CONNECTED; }
     BLEState getState() const { return _state; }
-    String getConnectedDeviceName() const;
 
     // Pairing
     bool startPairing();
-    bool isPairing() const { return _state == BLEState::PAIRING; }
-    void setPairingPin(uint32_t pin);
 
-    // Key press methods (keyboard HID)
+    // HID key press
     bool pressKey(uint8_t keyCode, uint8_t modifiers = 0);
     bool releaseKey();
     bool typeKey(uint8_t keyCode, uint8_t modifiers = 0);
 
-    // Consumer control methods (media/volume)
+    // HID consumer control
     bool pressConsumer(uint16_t consumerCode);
     bool releaseConsumer();
     bool sendConsumer(uint16_t consumerCode);
@@ -101,26 +101,33 @@ public:
     bool sendBack();
     bool sendHome();
 
-    // Media shortcuts
+    // Media / volume shortcuts
     bool sendPlayPause();
     bool sendVolumeUp();
     bool sendVolumeDown();
     bool sendMute();
     bool sendPower();
+    bool sendRewind();
+    bool sendFastForward();
 
-    // Google TV specific
+    // Google TV
     bool sendGoogleAssistant();
 
-    // BLE Callbacks
+    // --- Base station GATT ---
+    bool sendToBase(const uint8_t* data, size_t len);
+    void setBaseMessageCallback(BaseMessageCallback cb) { _baseCb = cb; }
+
+    // Battery
+    uint8_t getBatteryLevel() const { return _batteryLevel; }
+    void setBatteryLevel(uint8_t level);
+
+    // BLE callbacks
     void onConnect(BLEServer* server) override;
     void onDisconnect(BLEServer* server) override;
     void onWrite(BLECharacteristic* characteristic) override;
 
-    // Status
-    uint8_t getBatteryLevel() const { return _batteryLevel; }
-    void setBatteryLevel(uint8_t level);
-
 private:
+    // HID
     BLEServer* _server;
     BLEHIDDevice* _hid;
     BLECharacteristic* _inputKeyboard;
@@ -128,11 +135,16 @@ private:
     BLECharacteristic* _outputKeyboard;
     BLEAdvertising* _advertising;
 
+    // Custom GATT for base station
+    BLEService* _babelService;
+    BLECharacteristic* _txChar;  // notify (remote → base)
+    BLECharacteristic* _rxChar;  // write  (base → remote)
+    BaseMessageCallback _baseCb;
+
     BLEState _state;
     uint8_t _batteryLevel;
     bool _initialized;
 
-    // HID Report structures
     struct KeyboardReport {
         uint8_t modifiers;
         uint8_t reserved;
@@ -143,11 +155,9 @@ private:
         uint16_t code;
     } _consumerReport;
 
-    // Setup HID descriptors
     void setupHID();
+    void setupBabelService();
     void setupBattery();
-
-    // Send reports
     void sendKeyboardReport();
     void sendConsumerReport();
 };

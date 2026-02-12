@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <IRremoteESP8266.h>
+#include "config.h"
 
 // =============================================================================
 // IR Protocol Types
@@ -165,11 +166,13 @@ enum class ButtonAction : uint8_t {
     BACK,
     HOME,
     MENU,
-    INPUT,
+    INPUT_SOURCE,
     PLAY_PAUSE,
     STOP,
     REWIND,
     FAST_FORWARD,
+    ASSISTANT,
+    BASE_STATION,
     NUM_0,
     NUM_1,
     NUM_2,

@@ -10,19 +10,16 @@
 // =============================================================================
 enum class ButtonEvent : uint8_t {
     NONE = 0,
-    PRESSED,        // Initial press
-    RELEASED,       // Released after short press
-    LONG_PRESS,     // Held for BUTTON_LONG_PRESS_MS
-    REPEAT,         // Repeating while held (after long press)
-    DOUBLE_PRESS    // Two quick presses
+    PRESSED,
+    RELEASED,
+    LONG_PRESS,
+    REPEAT
 };
 
 // =============================================================================
-// Button State Structure
+// Per-button state (tracked by matrix position index 0..19)
 // =============================================================================
 struct ButtonState {
-    uint8_t pin;
-    ButtonAction action;
     bool currentState;
     bool lastState;
     bool isPressed;
@@ -30,91 +27,79 @@ struct ButtonState {
     uint32_t lastDebounceTime;
     uint32_t pressStartTime;
     uint32_t lastRepeatTime;
-    uint8_t pressCount;         // For double-press detection
-    uint32_t lastPressTime;     // For double-press timing
 };
 
 // =============================================================================
-// Callback type for button events
+// Callback type
 // =============================================================================
 typedef void (*ButtonCallback)(ButtonAction action, ButtonEvent event);
 
 // =============================================================================
-// Input Controller Class
-// Handles all physical button input with debouncing
+// Button matrix layout — maps (row, col) to ButtonAction
+//
+//              Col0(7)     Col1(8)     Col2(25)    Col3(36)
+// Row0(4):     POWER       VOL_UP      CH_UP       MUTE
+// Row1(12):    INPUT       VOL_DOWN    CH_DOWN     MENU
+// Row2(13):    UP          LEFT        SELECT      RIGHT
+// Row3(14):    DOWN        BACK        HOME        PLAY_PAUSE
+// Row4(27):    REWIND      FF          ASSISTANT   BASE_STATION
+// =============================================================================
+static const ButtonAction BUTTON_MAP[MATRIX_ROWS][MATRIX_COLS] = {
+    { ButtonAction::POWER,   ButtonAction::VOL_UP,       ButtonAction::CH_UP,      ButtonAction::MUTE         },
+    { ButtonAction::INPUT_SOURCE, ButtonAction::VOL_DOWN, ButtonAction::CH_DOWN,    ButtonAction::MENU         },
+    { ButtonAction::UP,      ButtonAction::LEFT,         ButtonAction::SELECT,     ButtonAction::RIGHT        },
+    { ButtonAction::DOWN,    ButtonAction::BACK,         ButtonAction::HOME,       ButtonAction::PLAY_PAUSE   },
+    { ButtonAction::REWIND,  ButtonAction::FAST_FORWARD, ButtonAction::ASSISTANT,  ButtonAction::BASE_STATION },
+};
+
+// =============================================================================
+// Input Controller Class — 5x4 matrix scanning with debounce / long-press / repeat
 // =============================================================================
 class InputController {
 public:
     InputController();
-    ~InputController();
 
-    // Initialize input pins
     bool begin();
 
-    // Update loop - call frequently
+    // Call from the input task at INPUT_POLL_INTERVAL
     void update();
 
-    // Get current button states
+    // Query
     bool isButtonPressed(ButtonAction action) const;
     bool isAnyButtonPressed() const;
     ButtonAction getLastPressedButton() const { return _lastPressed; }
 
-    // Event handling
-    void setCallback(ButtonCallback callback);
+    // Events
+    void setCallback(ButtonCallback cb) { _callback = cb; }
     bool hasEvent() const { return _eventQueue.count > 0; }
     bool getNextEvent(ButtonAction& action, ButtonEvent& event);
     void clearEvents();
-
-    // Button mapping
-    void mapButton(uint8_t pin, ButtonAction action);
-    ButtonAction getButtonAction(uint8_t pin) const;
-
-    // Configuration
-    void setDebounceTime(uint16_t ms) { _debounceTime = ms; }
-    void setLongPressTime(uint16_t ms) { _longPressTime = ms; }
-    void setRepeatTime(uint16_t ms) { _repeatTime = ms; }
-    void setDoublePressTime(uint16_t ms) { _doublePressTime = ms; }
-
-    // Enable/disable specific buttons
-    void enableButton(ButtonAction action, bool enable);
-    bool isButtonEnabled(ButtonAction action) const;
-
-    // Sleep mode (disable interrupts/polling)
-    void sleep();
-    void wake();
-
-    // Get raw button index for a pin
-    int8_t getButtonIndex(uint8_t pin) const;
 
 private:
     ButtonState _buttons[NUM_BUTTONS];
     ButtonCallback _callback;
     ButtonAction _lastPressed;
     bool _initialized;
-    bool _sleeping;
 
-    // Timing configuration
-    uint16_t _debounceTime;
-    uint16_t _longPressTime;
-    uint16_t _repeatTime;
-    uint16_t _doublePressTime;
-
-    // Simple event queue
+    // Simple ring-buffer event queue
     struct EventQueue {
         static const uint8_t MAX_EVENTS = 16;
-        struct Event {
+        struct Entry {
             ButtonAction action;
             ButtonEvent event;
-        } events[MAX_EVENTS];
+        } entries[MAX_EVENTS];
         uint8_t head;
         uint8_t tail;
         uint8_t count;
     } _eventQueue;
 
-    // Internal methods
-    void processButton(uint8_t index);
+    // Read a single matrix intersection
+    bool readKey(uint8_t row, uint8_t col);
+
+    // Process debounce / long-press / repeat for one key
+    void processButton(uint8_t index, bool raw);
+
     void queueEvent(ButtonAction action, ButtonEvent event);
-    void initButton(uint8_t index, uint8_t pin, ButtonAction action);
 };
 
 // Global instance

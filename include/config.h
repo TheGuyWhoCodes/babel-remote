@@ -4,87 +4,65 @@
 #include <Arduino.h>
 
 // =============================================================================
-// Hardware Configuration
-// Adjust these pins based on your wiring
+// Hardware Configuration — Adafruit ESP32 Feather V2
 // =============================================================================
 
-// IR Blaster Pin (must be PWM capable)
-#if defined(ARDUINO_ADAFRUIT_FEATHER_ESP32S3)
-    #define IR_SEND_PIN         11
-    #define IR_RECV_PIN         12  // Optional IR receiver for learning
-#elif defined(ARDUINO_ADAFRUIT_FEATHER_ESP32_V2)
-    #define IR_SEND_PIN         26
-    #define IR_RECV_PIN         25
-#else
-    #define IR_SEND_PIN         26
-    #define IR_RECV_PIN         25
-#endif
+// IR Blaster Pin
+#define IR_SEND_PIN             26
 
-// Button Pins (directly wired buttons, directly connect to GND)
-#if defined(ARDUINO_ADAFRUIT_FEATHER_ESP32S3)
-    #define BTN_UP              1
-    #define BTN_DOWN            2
-    #define BTN_LEFT            3
-    #define BTN_RIGHT           4
-    #define BTN_SELECT          5
-    #define BTN_BACK            6
-    #define BTN_HOME            8
-    #define BTN_POWER           9
-    #define BTN_VOL_UP          10
-    #define BTN_VOL_DOWN        13
-    #define BTN_MUTE            14
-#else
-    #define BTN_UP              32
-    #define BTN_DOWN            33
-    #define BTN_LEFT            25
-    #define BTN_RIGHT           26
-    #define BTN_SELECT          27
-    #define BTN_BACK            14
-    #define BTN_HOME            12
-    #define BTN_POWER           13
-    #define BTN_VOL_UP          34
-    #define BTN_VOL_DOWN        35
-    #define BTN_MUTE            36
-#endif
+// =============================================================================
+// SPI Bus (shared between eInk Feather Friend and ESP32)
+// =============================================================================
+#define SPI_SCK                 5
+#define SPI_MOSI                19
+#define SPI_MISO                21
 
-// Button array for easy iteration
-static const uint8_t BUTTON_PINS[] = {
-    BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT,
-    BTN_SELECT, BTN_BACK, BTN_HOME, BTN_POWER,
-    BTN_VOL_UP, BTN_VOL_DOWN, BTN_MUTE
-};
-static const uint8_t NUM_BUTTONS = sizeof(BUTTON_PINS) / sizeof(BUTTON_PINS[0]);
+// =============================================================================
+// eInk Display — Adafruit 3.52" 340x180 Quad-Color (via eInk Feather Friend)
+// Driver: JD79661 — ThinkInk_352_Quadcolor_AJHE5
+// =============================================================================
+#define EPD_DC                  33
+#define EPD_CS                  15
+#define SRAM_CS                 32
+#define EPD_RESET               -1
+#define EPD_BUSY                -1
 
-// Button debounce time in milliseconds
+#define SCREEN_WIDTH            340
+#define SCREEN_HEIGHT           180
+
+// =============================================================================
+// Button Matrix — 5 rows x 4 cols = 20 buttons (active-low scanning)
+// =============================================================================
+// Row pins (output, active low)
+#define MATRIX_ROWS             5
+#define MATRIX_COLS             4
+#define NUM_BUTTONS             (MATRIX_ROWS * MATRIX_COLS)
+
+static const uint8_t ROW_PINS[MATRIX_ROWS] = { 4, 12, 13, 14, 27 };
+static const uint8_t COL_PINS[MATRIX_COLS]  = { 7,  8, 25, 36 };
+
+// Note: GPIO 36 is input-only (no internal pullup) — needs external pullup.
+// Note: GPIO 12 is a boot-strapping pin — avoid pulling high during boot.
+
+// Button debounce / long-press / repeat timing
 #define BUTTON_DEBOUNCE_MS      50
 #define BUTTON_LONG_PRESS_MS    800
 #define BUTTON_REPEAT_MS        150
 
 // =============================================================================
-// Display Configuration
-// =============================================================================
-#define SCREEN_WIDTH            240
-#define SCREEN_HEIGHT           320
-#define SCREEN_ROTATION         0       // 0, 1, 2, or 3
-
-// Colors (RGB565)
-#define COLOR_BACKGROUND        0x0000  // Black
-#define COLOR_TEXT              0xFFFF  // White
-#define COLOR_HIGHLIGHT         0x07E0  // Green
-#define COLOR_ACCENT            0x001F  // Blue
-#define COLOR_WARNING           0xFBE0  // Orange
-#define COLOR_ERROR             0xF800  // Red
-
-// =============================================================================
 // Bluetooth Configuration
 // =============================================================================
-#define BLE_DEVICE_NAME         "Universal Remote"
+#define BLE_DEVICE_NAME         "Babel Remote"
 #define BLE_MANUFACTURER        "BabelRemote"
 
-// Google TV uses Android TV Remote Service protocol
-// We implement BLE HID for basic control
+// HID report IDs
 #define BLE_HID_REPORT_ID       1
 #define BLE_CONSUMER_REPORT_ID  2
+
+// Custom GATT service for base station communication
+#define BABEL_SERVICE_UUID      "babel0001-dead-beef-cafe-babababab000"
+#define BABEL_TX_CHAR_UUID      "babel0001-dead-beef-cafe-babababab001"
+#define BABEL_RX_CHAR_UUID      "babel0001-dead-beef-cafe-babababab002"
 
 // =============================================================================
 // Storage Configuration (NVS/SPIFFS)
@@ -93,7 +71,6 @@ static const uint8_t NUM_BUTTONS = sizeof(BUTTON_PINS) / sizeof(BUTTON_PINS[0]);
 #define DEVICE_CONFIG_FILE      "/config.json"
 #define IR_CODES_FILE           "/ir_codes.json"
 
-// Maximum stored devices and codes
 #define MAX_DEVICES             10
 #define MAX_IR_CODES_PER_DEVICE 50
 #define MAX_DEVICE_NAME_LEN     32
@@ -105,14 +82,14 @@ static const uint8_t NUM_BUTTONS = sizeof(BUTTON_PINS) / sizeof(BUTTON_PINS[0]);
 #define TASK_STACK_SIZE_MEDIUM  4096
 #define TASK_STACK_SIZE_LARGE   8192
 
-#define TASK_PRIORITY_INPUT     3   // Highest - responsive buttons
+#define TASK_PRIORITY_INPUT     3   // Highest — responsive buttons
 #define TASK_PRIORITY_DISPLAY   2
 #define TASK_PRIORITY_IR        2
-#define TASK_PRIORITY_BLE       1   // Lower - runs in background
+#define TASK_PRIORITY_BLE       1
 
 // Task update intervals (ms)
 #define INPUT_POLL_INTERVAL     10
-#define DISPLAY_UPDATE_INTERVAL 50
+#define DISPLAY_UPDATE_INTERVAL 500   // eInk is slow — no fast refresh
 #define BLE_UPDATE_INTERVAL     20
 
 // =============================================================================
